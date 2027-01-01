@@ -82,9 +82,19 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["SUPPORT_20"] = low.rolling(window=20).min()
     out["RESISTANCE_20"] = high.rolling(window=20).max()
 
-    # 布林通道（20 日均線 ± 2 倍標準差）
+    # 布林通道（20 日均線 ± 2 倍標準差）與帶寬壓縮指標
     bb_std = close.rolling(window=20).std()
     out["BB_UPPER"] = out["MA20"] + 2.0 * bb_std
     out["BB_LOWER"] = out["MA20"] - 2.0 * bb_std
+    out["BB_WIDTH"] = (out["BB_UPPER"] - out["BB_LOWER"]) / out["MA20"].replace(
+        0, np.nan
+    )
+    out["BB_WIDTH_MIN20"] = out["BB_WIDTH"].rolling(window=20).min()
+
+    # 量能與均線斜率（供突破確認與回檔買進使用）
+    volume = out["Volume"].astype(float)
+    out["VOL_MA20"] = volume.rolling(window=20).mean()
+    out["VOL_RATIO"] = volume / out["VOL_MA20"].replace(0, np.nan)
+    out["MA20_SLOPE"] = out["MA20"].diff(5)
 
     return out

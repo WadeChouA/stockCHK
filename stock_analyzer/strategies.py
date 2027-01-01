@@ -1,4 +1,4 @@
-"""三種可切換的股票買賣點位判斷策略（綜合評分、均線交叉、KD+RSI）。"""
+"""五種可切換的股票買賣點位判斷策略（綜合評分、均線交叉、KD+RSI、布林突破、多頭回檔）。"""
 
 from __future__ import annotations
 
@@ -9,12 +9,14 @@ import pandas as pd
 
 from stock_analyzer.indicators import add_indicators
 
-StrategyKey = Literal["composite", "ma", "kd_rsi"]
+StrategyKey = Literal["composite", "ma", "kd_rsi", "bb_breakout", "pullback"]
 
 STRATEGIES: dict[StrategyKey, str] = {
     "composite": "綜合技術指標評分（MA + RSI + MACD + KD）",
     "ma": "均線交叉策略（MA5 / MA20 / MA60）",
     "kd_rsi": "KD + RSI 擺盪指標（超買超賣轉折）",
+    "bb_breakout": "布林通道壓縮突破（抓盤整帶量起漲）",
+    "pullback": "多頭回檔買進（順勢回測月線不追高）",
 }
 
 ACTION_PRIORITY: dict[str, int] = {
@@ -277,6 +279,192 @@ def _eval_composite_strategy(
     return score, 8, reasons
 
 
+def _eval_bb_breakout_strategy(
+    curr: pd.Series, prev: pd.Series
+) -> tuple[int, int, list[str]]:
+    """布林通道壓縮突破策略：抓盤整收斂後的帶量向上突破或向下破底。"""
+    score = 0
+    reasons: list[str] = []
+    close = float(curr["Close"])
+    p_close = float(prev["Close"])
+    bb_up, bb_lo, ma20 = curr["BB_UPPER"], curr["BB_LOWER"], curr["MA20"]
+    p_up, p_lo = prev["BB_UPPER"], prev["BB_LOWER"]
+    bb_w = curr.get("BB_WIDTH")
+    bb_w_min = curr.get("BB_WIDTH_MIN20")
+    vol_ratio = curr.get("VOL_RATIO")
+
+    if pd.isna(bb_up) or pd.isna(bb_lo) or pd.isna(ma20):
+        return 0, 6, ["布林通道資料尚未齊全（需至少 20 日）"]
+
+    # 1. 是否處於或剛離開壓縮收斂期（Squeeze）
+    is_squeezed = False
+    if pd.notna(bb_w) and pd.notna(bb_w_min) and float(bb_w_min) > 0:
+        if float(bb_w) <= float(bb_w_min) * 1.2 or float(bb_w) < 0.10:
+            is_squeezed = True
+
+    # 2. 突破上軌 / 跌破下軌判斷
+    if pd.notna(p_up) and p_close <= float(p_up) and close > float(bb_up):
+        score += 3
+        reasons.append("股價向上突破布林上軌（波段突破訊號）")
+        if is_squeezed:
+            score += 1
+            reasons.append("布林帶寬收斂後轉折向上（壓縮突破）")
+        if pd.notna(vol_ratio):
+            vr = float(vol_ratio)
+            if vr >= 1.5:
+                score += 2
+                reasons.append(f"伴隨明顯放量確認（量比 {vr:.1f}x）")
+            elif vr < 0.8:
+                score -= 1
+                reasons.append(f"突破量能偏縮（量比 {vr:.1f}x，留意假突破）")
+    elif close > float(bb_up):
+        score += 2
+        reasons.append("股價沿布林上軌強勢推進")
+        if pd.notna(vol_ratio) and float(vol_ratio) >= 1.3:
+            score += 1
+            reasons.append(f"量能維持熱度（量比 {float(vol_ratio):.1f}x）")
+    elif pd.notna(p_lo) and p_close >= float(p_lo) and close < float(bb_lo):
+        score -= 3
+        reasons.append("股價向下跌破布林下軌（破底轉弱）")
+        if pd.notna(vol_ratio) and float(vol_ratio) >= 1.5:
+            score -= 2
+            reasons.append(f"伴隨放量下殺（量比 {float(vol_ratio):.1f}x）")
+    elif close < float(bb_lo):
+        score -= 2
+        reasons.append("股價持續壓在布林下軌之下（弱勢下行）")
+    else:
+        # 在通道內：檢視中軌（MA20）位置與壓縮蓄勢
+        if close >= float(ma20):
+            score += 1
+            reasons.append("股價位於布林中軌（MA20）之上")
+            if is_squeezed:
+                score += 1
+                reasons.append("布林通道明顯收斂壓縮，留意向上變盤機會")
+        else:
+            score -= 1
+            reasons.append("股價位於布林中軌（MA20）之下")
+            if pd.notna(p_close) and p_close >= float(ma20):
+                score -= 1
+                reasons.append("跌破布林中軌支撐，短線轉弱")
+
+    return score, 6, reasons
+
+
+def _eval_pullback_strategy(
+    curr: pd.Series, prev: pd.Series
+) -> tuple[int, int, list[str]]:
+    """多頭回檔買進策略：長線多頭趨勢中，趁短線拉回月線支撐縮量止跌時進場。"""
+    score = 0
+    reasons: list[str] = []
+    close = float(curr["Close"])
+    open_p = float(curr["Open"])
+    low_p = float(curr["Low"])
+    p_close = float(prev["Close"])
+    ma20 = curr["MA20"]
+    ma60 = curr["MA60"]
+    ma20_slope = curr.get("MA20_SLOPE")
+    rsi = curr["RSI14"]
+    vol_ratio = curr.get("VOL_RATIO")
+
+    if pd.isna(ma20):
+        return 0, 6, ["均線資料尚未齊全（需至少 20 日）"]
+
+    ma20_f = float(ma20)
+    dist_ma20 = (close - ma20_f) / ma20_f if ma20_f > 0 else 0.0
+
+    # 1. 長線大趨勢過濾（季線 MA60 與月線斜率）
+    in_uptrend = False
+    if pd.notna(ma60):
+        ma60_f = float(ma60)
+        slope_up = pd.notna(ma20_slope) and float(ma20_slope) > 0
+        if close > ma60_f and ma20_f >= ma60_f and slope_up:
+            in_uptrend = True
+            score += 2
+            reasons.append("長線多頭格局（股價與 MA20 站穩季線之上且月線上揚）")
+        elif close > ma60_f:
+            in_uptrend = True
+            score += 1
+            reasons.append("股價維持在季線 MA60 之上")
+        elif close < ma60_f and ma20_f < ma60_f:
+            score -= 3
+            reasons.append("長線處於空頭格局（股價與月線均在季線之下，不建議逆勢接刀）")
+        else:
+            score -= 1
+            reasons.append("股價跌落季線 MA60 下方，趨勢轉弱")
+    else:
+        if pd.notna(ma20_slope) and float(ma20_slope) > 0 and close >= ma20_f * 0.98:
+            in_uptrend = True
+            score += 1
+            reasons.append("月線 MA20 維持上揚趨勢")
+
+    # 2. 回測月線支撐買點 vs 乖離過大追高警示
+    if in_uptrend:
+        if -0.025 <= dist_ma20 <= 0.04:
+            if close >= open_p or close > p_close or low_p <= ma20_f * 1.015:
+                score += 2
+                reasons.append(
+                    f"回測月線 MA20 支撐並止跌企穩（距月線 {dist_ma20:+.1%}）"
+                )
+            else:
+                score += 1
+                reasons.append(
+                    f"拉回接近月線支撐區（距月線 {dist_ma20:+.1%}，觀察止跌）"
+                )
+            if pd.notna(vol_ratio) and float(vol_ratio) <= 0.95:
+                score += 1
+                reasons.append(f"回檔量縮籌碼安定（量比 {float(vol_ratio):.1f}x）")
+        elif dist_ma20 > 0.12:
+            score -= 2
+            reasons.append(
+                f"短線正乖離過大（距月線 {dist_ma20:+.1%}），不宜追高可留意分批停利"
+            )
+        elif dist_ma20 < -0.03:
+            score -= 2
+            reasons.append(f"跌破月線 MA20 支撐（{dist_ma20:+.1%}），留意短線轉弱")
+
+        if pd.notna(rsi):
+            rsi_f = float(rsi)
+            if 35 <= rsi_f <= 52:
+                score += 1
+                reasons.append(f"多頭回檔期間 RSI14={rsi_f:.1f} 降溫至健康區間")
+            elif rsi_f >= 75:
+                score -= 2
+                reasons.append(f"RSI14={rsi_f:.1f} 短線過熱，等待拉回再布局")
+    else:
+        if dist_ma20 < -0.02:
+            score -= 1
+            reasons.append(f"股價弱於月線（{dist_ma20:+.1%}），建議保守觀望或減碼")
+
+    return score, 6, reasons
+
+
+def evaluate_bar(
+    curr: pd.Series,
+    prev: pd.Series,
+    strategy: StrategyKey,
+) -> tuple[str, int, int, list[str]]:
+    """對單一 K 線執行指定策略評分，回傳 (action, score, max_score, reasons)。"""
+    if strategy == "ma":
+        score, max_score, reasons = _eval_ma_strategy(curr, prev)
+        action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
+    elif strategy == "kd_rsi":
+        score, max_score, reasons = _eval_kd_rsi_strategy(curr, prev)
+        action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
+    elif strategy == "bb_breakout":
+        score, max_score, reasons = _eval_bb_breakout_strategy(curr, prev)
+        action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
+    elif strategy == "pullback":
+        score, max_score, reasons = _eval_pullback_strategy(curr, prev)
+        action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
+    else:
+        score, max_score, reasons = _eval_composite_strategy(curr, prev)
+        action = _score_to_action(score, strong_threshold=5, mild_threshold=2)
+
+    if not reasons:
+        reasons.append("各項技術指標處於中性整理區間")
+    return action, score, max_score, reasons
+
+
 def analyze_stock(
     ticker: str,
     df: pd.DataFrame,
@@ -291,19 +479,7 @@ def analyze_stock(
     enriched = add_indicators(df)
     curr = enriched.iloc[-1]
     prev = enriched.iloc[-2]
-
-    if strategy == "ma":
-        score, max_score, reasons = _eval_ma_strategy(curr, prev)
-        action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
-    elif strategy == "kd_rsi":
-        score, max_score, reasons = _eval_kd_rsi_strategy(curr, prev)
-        action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
-    else:
-        score, max_score, reasons = _eval_composite_strategy(curr, prev)
-        action = _score_to_action(score, strong_threshold=5, mild_threshold=2)
-
-    if not reasons:
-        reasons.append("各項技術指標處於中性整理區間")
+    action, score, max_score, reasons = evaluate_bar(curr, prev, strategy)
 
     latest_price = round(float(curr["Close"]), 2)
     prev_close = float(prev["Close"])
@@ -344,6 +520,7 @@ def analyze_stock(
             "MACD_SIGNAL": _safe_float(curr["MACD_SIGNAL"]),
             "K9": _safe_float(curr["K9"]),
             "D9": _safe_float(curr["D9"]),
+            "VOL_RATIO": _safe_float(curr.get("VOL_RATIO")),
         },
     )
 
@@ -362,15 +539,7 @@ def compute_signal_markers(
     for i in range(20, len(enriched)):
         curr = enriched.iloc[i]
         prev = enriched.iloc[i - 1]
-        if strategy == "ma":
-            score, _, reasons = _eval_ma_strategy(curr, prev)
-            action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
-        elif strategy == "kd_rsi":
-            score, _, reasons = _eval_kd_rsi_strategy(curr, prev)
-            action = _score_to_action(score, strong_threshold=4, mild_threshold=2)
-        else:
-            score, _, reasons = _eval_composite_strategy(curr, prev)
-            action = _score_to_action(score, strong_threshold=5, mild_threshold=2)
+        action, _, _, reasons = evaluate_bar(curr, prev, strategy)
 
         if "買進" in action:
             side = "BUY"
@@ -379,7 +548,6 @@ def compute_signal_markers(
         else:
             side = "HOLD"
 
-        # 僅在訊號由非買轉買、或由非賣轉賣時標記，避免圖上箭頭過度擁擠
         if side in {"BUY", "SELL"} and side != prev_side:
             records.append(
                 {

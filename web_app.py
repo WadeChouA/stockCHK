@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+from stock_analyzer.backtest import BacktestSummary, compare_strategies, run_backtest
 from stock_analyzer.data import fetch_history, load_watchlist
 from stock_analyzer.indicators import add_indicators
 from stock_analyzer.strategies import (
@@ -98,30 +99,71 @@ def _run_batch_scan(
     tickers: list[str],
     strategy: StrategyKey,
     period: str,
-) -> tuple[list[SignalResult], dict[str, pd.DataFrame], list[tuple[str, str]]]:
+) -> tuple[
+    list[SignalResult],
+    dict[str, pd.DataFrame],
+    dict[str, pd.DataFrame],
+    list[tuple[str, str]],
+]:
     results: list[SignalResult] = []
     histories: dict[str, pd.DataFrame] = {}
+    raw_histories: dict[str, pd.DataFrame] = {}
     errors: list[tuple[str, str]] = []
 
-    def _worker(raw_t: str) -> tuple[SignalResult, pd.DataFrame]:
+    def _worker(raw_t: str) -> tuple[SignalResult, pd.DataFrame, pd.DataFrame]:
         symbol, df = _cached_fetch(raw_t, period)
         enriched = add_indicators(df)
         sig = analyze_stock(symbol, df, strategy=strategy)
-        return sig, enriched
+        return sig, enriched, df
 
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(tickers)))) as pool:
         fmap = {pool.submit(_worker, t): t for t in tickers}
         for fut in as_completed(fmap):
             raw_t = fmap[fut]
             try:
-                sig, enriched = fut.result()
+                sig, enriched, raw_df = fut.result()
                 results.append(sig)
                 histories[sig.ticker] = enriched
+                raw_histories[sig.ticker] = raw_df
             except Exception as exc:  # noqa: BLE001
                 errors.append((raw_t, str(exc)))
 
     results.sort(key=lambda r: (ACTION_PRIORITY.get(r.action, 9), -abs(r.score)))
-    return results, histories, errors
+    return results, histories, raw_histories, errors
+
+
+def _build_equity_chart(bt: BacktestSummary) -> go.Figure:
+    curve = bt.equity_curve
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=curve["date"],
+            y=curve["strategy_equity"],
+            mode="lines",
+            line={"color": "#38bdf8", "width": 2.4},
+            name=f"策略淨值（{bt.total_return_pct:+.2f}%）",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=curve["date"],
+            y=curve["buy_hold_equity"],
+            mode="lines",
+            line={"color": "#94a3b8", "width": 1.8, "dash": "dash"},
+            name=f"買進持有 Buy & Hold（{bt.buy_hold_return_pct:+.2f}%）",
+        )
+    )
+    fig.add_hline(y=100.0, line_dash="dot", line_color="rgba(148,163,184,0.35)")
+    fig.update_layout(
+        title=f"{bt.ticker} 策略淨值曲線對比（起始本金 = 100）",
+        height=360,
+        template="plotly_dark",
+        hovermode="x unified",
+        margin={"l": 10, "r": 16, "t": 44, "b": 10},
+        yaxis_title="淨值（起始 100）",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0},
+    )
+    return fig
 
 
 def _build_plotly_chart(
@@ -467,7 +509,9 @@ def main() -> None:
         return
 
     with st.spinner(f"正在掃描 {len(tickers)} 檔股票（{STRATEGIES[strategy_key]}）..."):
-        results, histories, errors = _run_batch_scan(tickers, strategy_key, period)
+        results, histories, raw_histories, errors = _run_batch_scan(
+            tickers, strategy_key, period
+        )
 
     if errors:
         with st.expander(f"⚠ 有 {len(errors)} 檔標的無法取得資料", expanded=False):
@@ -575,28 +619,150 @@ def main() -> None:
 
     sig = result_map[selected_ticker]
     enriched = histories[selected_ticker]
+    raw_df = raw_histories[selected_ticker]
 
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("最新收盤價", f"{sig.latest_price:,.2f}", f"{sig.change_pct:+.2f}%")
-    m2.metric("目前訊號", sig.action, f"評分 {sig.score:+d}/{sig.max_score}")
-    m3.metric("近 20 日支撐", f"{sig.support:,.2f}")
-    m4.metric("近 20 日壓力", f"{sig.resistance:,.2f}")
-    m5.metric("參考停損價", f"{sig.stop_loss:,.2f}")
-    m6.metric("參考停利價", f"{sig.take_profit:,.2f}")
-
-    fig = _build_plotly_chart(
-        signal=sig,
-        enriched=enriched,
-        strategy=strategy_key,
-        tw_colors=tw_colors,
-        show_bb=show_bb,
-        show_markers=show_markers,
+    tab_chart, tab_backtest = st.tabs(
+        ["📊 K 線圖與買賣點位", "🧪 策略歷史回測 & 5 策略 PK"]
     )
-    st.plotly_chart(fig, use_container_width=True)
 
-    st.markdown("**判斷依據與指標數值：**")
-    for reason in sig.reasons:
-        st.markdown(f"- {reason}")
+    with tab_chart:
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("最新收盤價", f"{sig.latest_price:,.2f}", f"{sig.change_pct:+.2f}%")
+        m2.metric("目前訊號", sig.action, f"評分 {sig.score:+d}/{sig.max_score}")
+        m3.metric("近 20 日支撐", f"{sig.support:,.2f}")
+        m4.metric("近 20 日壓力", f"{sig.resistance:,.2f}")
+        m5.metric("參考停損價", f"{sig.stop_loss:,.2f}")
+        m6.metric("參考停利價", f"{sig.take_profit:,.2f}")
+
+        fig = _build_plotly_chart(
+            signal=sig,
+            enriched=enriched,
+            strategy=strategy_key,
+            tw_colors=tw_colors,
+            show_bb=show_bb,
+            show_markers=show_markers,
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.markdown("**判斷依據與指標數值：**")
+        for reason in sig.reasons:
+            st.markdown(f"- {reason}")
+
+    with tab_backtest:
+        st.caption(
+            "無未來函數模擬：當日收盤觸發買賣訊號後，一律於**隔日開盤價**執行進出並扣除手續費。"
+            "建議在左側將歷史區間選為「近 1 年」或「近 2 年」，回測樣本更完整。"
+        )
+        bc1, bc2 = st.columns(2)
+        fee_pct = bc1.number_input(
+            "單邊手續費／滑價（%）",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.15,
+            step=0.05,
+        )
+        stop_pct = bc2.slider(
+            "固定停損保護（%，設為 0 則純依策略出場）",
+            min_value=0,
+            max_value=20,
+            value=8,
+            step=1,
+        )
+
+        fee_rate = fee_pct / 100.0
+        stop_rate = stop_pct / 100.0
+
+        bt = run_backtest(
+            ticker=selected_ticker,
+            df=raw_df,
+            strategy=strategy_key,
+            fee_rate=fee_rate,
+            stop_loss_pct=stop_rate,
+        )
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric(
+            "策略總報酬",
+            f"{bt.total_return_pct:+.2f}%",
+            f"對比買進持有 {bt.excess_return_pct:+.2f}%",
+        )
+        k2.metric("買進持有報酬", f"{bt.buy_hold_return_pct:+.2f}%")
+        k3.metric("交易勝率", f"{bt.win_rate_pct:.1f}%")
+        k4.metric(
+            "交易次數",
+            f"{bt.trade_count} 筆",
+            f"均筆 {bt.avg_return_pct:+.2f}%",
+        )
+        k5.metric("最大回撤 (MDD)", f"{bt.max_drawdown_pct:.2f}%")
+
+        st.plotly_chart(_build_equity_chart(bt), use_container_width=True)
+
+        st.markdown("#### 🏆 5 大策略歷史績效 PK 排行榜（同一檔股票）")
+        all_bts = compare_strategies(
+            ticker=selected_ticker,
+            df=raw_df,
+            fee_rate=fee_rate,
+            stop_loss_pct=stop_rate,
+        )
+        pk_df = pd.DataFrame(
+            [
+                {
+                    "策略": STRATEGIES[item.strategy],
+                    "策略總報酬(%)": item.total_return_pct,
+                    "買進持有(%)": item.buy_hold_return_pct,
+                    "超額報酬(%)": item.excess_return_pct,
+                    "勝率(%)": item.win_rate_pct,
+                    "交易次數": item.trade_count,
+                    "最大回撤(%)": item.max_drawdown_pct,
+                }
+                for item in all_bts
+            ]
+        )
+        st.dataframe(
+            pk_df.style.format(
+                {
+                    "策略總報酬(%)": "{:+.2f}%",
+                    "買進持有(%)": "{:+.2f}%",
+                    "超額報酬(%)": "{:+.2f}%",
+                    "勝率(%)": "{:.1f}%",
+                    "最大回撤(%)": "{:.2f}%",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.markdown(f"#### 📝 逐筆模擬交易明細（{bt.start_date} ～ {bt.end_date}）")
+        if not bt.trades:
+            st.info(
+                "此期間內該策略未觸發任何完整交易，可嘗試切換其他策略或拉長歷史區間。"
+            )
+        else:
+            trades_df = pd.DataFrame(
+                [
+                    {
+                        "進場日": t.entry_date,
+                        "進場價": t.entry_price,
+                        "出場日": t.exit_date,
+                        "出場價": t.exit_price,
+                        "持有天數": t.holding_days,
+                        "報酬率(%)": t.return_pct,
+                        "出場原因": t.exit_reason,
+                    }
+                    for t in bt.trades
+                ]
+            )
+            st.dataframe(
+                trades_df.style.format(
+                    {
+                        "進場價": "{:,.2f}",
+                        "出場價": "{:,.2f}",
+                        "報酬率(%)": "{:+.2f}%",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 
 if __name__ == "__main__":
