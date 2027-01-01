@@ -1,0 +1,7 @@
+# Streamlit Community Cloud 雲端部署相依套件（純跨平台套件，不含 macOS 專屬套件）
+numpy>=2.0
+pandas>=2.2
+plotly>=5.24
+rich>=13.9
+streamlit>=1.40
+yfinance>=0.2.50
